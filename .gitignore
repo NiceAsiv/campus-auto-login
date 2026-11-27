@@ -1,0 +1,17 @@
+credential.xml
+*.log
+/artifacts/
+/release/
+config.json
+config.json.new
+*.clixml
+*.pfx
+*.key
+.env
+.env.*
+.vs/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store

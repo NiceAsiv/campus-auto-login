@@ -1,0 +1,33 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify tag matches VERSION
+        shell: powershell
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw 'Tag and VERSION must match.' }
+      - name: Build installer
+        shell: powershell
+        run: .\scripts\build-installer.ps1
+      - name: Run offline checks
+        shell: powershell
+        run: .\scripts\test.ps1 -SkipBuild
+      - name: Publish release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          gh release create $env:GITHUB_REF_NAME "artifacts/$version/CampusAutoLogin-Setup-$version.exe" "artifacts/$version/SHA256SUMS.txt" --verify-tag --title "CampusAutoLogin $version" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed.' }

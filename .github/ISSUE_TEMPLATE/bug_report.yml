@@ -1,0 +1,23 @@
+name: 故障报告
+description: 提交脱敏的故障复现信息
+body:
+  - type: markdown
+    attributes:
+      value: 请勿上传真实账号、密码、Cookie、Token、抓包或未脱敏配置。安全问题请通过 Security 私下报告。
+  - type: input
+    id: version
+    attributes:
+      label: 程序版本和 Windows 版本
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 复现步骤、实际行为与预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏错误标识和退出码
+      description: 只提供必要的错误标识；不要粘贴完整认证响应。
