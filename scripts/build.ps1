@@ -10,6 +10,6 @@ $exe = Join-Path $output 'CampusAutoLogin.exe'
 $versionSource = Join-Path $output 'Version.g.cs'
 $metadata = '[assembly: System.Reflection.AssemblyVersion("' + $version + '.0")]' + "`r`n" + '[assembly: System.Reflection.AssemblyFileVersion("' + $version + '.0")]'
 Set-Content -LiteralPath $versionSource -Value $metadata -Encoding UTF8
-& $compiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$exe" "/win32icon:$root\assets\app.ico" "/resource:$root\assets\app.ico,app.ico" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.ServiceProcess.dll /reference:System.Security.dll /reference:System.Web.Extensions.dll /reference:System.Xml.dll "/resource:$root\src\portal.ps1,portal.ps1" "$root\src\CampusAutoLogin.cs" $versionSource
+& $compiler /nologo /target:winexe /platform:anycpu /optimize+ "/out:$exe" "/win32icon:$root\assets\app.ico" "/resource:$root\assets\app.ico,app.ico" "/resource:$root\assets\logo.png,logo.png" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.ServiceProcess.dll /reference:System.Security.dll /reference:System.Web.Extensions.dll /reference:System.Xml.dll "/resource:$root\src\portal.ps1,portal.ps1" "$root\src\CampusAutoLogin.cs" "$root\src\Settings.Design.cs" $versionSource
 if ($LASTEXITCODE -ne 0) { throw '编译失败。' }
 Write-Host "已生成 $exe"

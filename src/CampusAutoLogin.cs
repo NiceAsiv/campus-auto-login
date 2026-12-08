@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text;
 using System.Linq;
@@ -16,6 +16,7 @@ using System.Web.Script.Serialization;
 using System.Xml;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using System.Threading.Tasks;
 
 [assembly: System.Reflection.AssemblyTitle("校园网自动连接")]
 
@@ -28,6 +29,14 @@ namespace CampusAutoLogin {
         public string Password = "";
         public string PortalUrl = "http://10.182.0.3:8080/portal?ssid=XJTUEIE_5G&url=http%3A%2F%2Fwww.msftconnecttest.com%2Fredirect";
         public int Interval = 30;
+        public bool Wired = false;
+        public string Adapter = "portalserver";
+        public string LoginPath = "/login";
+        public string UsernameField = "username";
+        public string PasswordField = "password";
+        public string ExtraFields = "{}";
+        public string ProbeUrl = "";
+        public string ProbeExpected = "";
     }
     public static class Store {
         public const string ServiceName = "CampusAutoLogin";
@@ -102,10 +111,10 @@ namespace CampusAutoLogin {
             if (File.Exists(ConfigFile)) File.Replace(temp, ConfigFile, null); else File.Move(temp, ConfigFile);
         }
         public static void Validate(Configuration c) {
-            if (c == null || String.IsNullOrWhiteSpace(c.Ssid) || Encoding.UTF8.GetByteCount(c.Ssid) > 32)
+            if (c == null || (!c.Wired && String.IsNullOrWhiteSpace(c.Ssid)) || Encoding.UTF8.GetByteCount(c.Ssid ?? "") > 32)
                 throw new ArgumentException("Wi-Fi 名称必填，且 UTF-8 长度不能超过 32 字节。");
             if (!new [] { "saved", "open", "wpa2", "wpa3" }.Contains(c.WifiMode)) throw new ArgumentException("Wi-Fi 安全类型无效。");
-            if ((c.WifiMode == "wpa2" || c.WifiMode == "wpa3") && (c.WifiPassword.Length < 8 || c.WifiPassword.Length > 63 || c.WifiPassword.Any(ch => ch < 32 || ch > 126)))
+            if (!c.Wired && (c.WifiMode == "wpa2" || c.WifiMode == "wpa3") && (c.WifiPassword.Length < 8 || c.WifiPassword.Length > 63 || c.WifiPassword.Any(ch => ch < 32 || ch > 126)))
                 throw new ArgumentException("Wi-Fi 密码请填写 8–63 位可打印 ASCII 字符，或选择使用 Windows 已保存配置。");
             if (String.IsNullOrWhiteSpace(c.Username) || String.IsNullOrEmpty(c.Password)) throw new ArgumentException("请填写网页认证账号和密码。");
             if (!String.IsNullOrWhiteSpace(c.PortalUrl)) {
@@ -114,6 +123,21 @@ namespace CampusAutoLogin {
                     throw new ArgumentException("认证地址必须是完整的 http:// 或 https:// 地址，不能含用户名密码。");
             }
             if (c.Interval < 15 || c.Interval > 3600) throw new ArgumentException("检测间隔须为 15–3600 秒。");
+            if (c.Adapter != "portalserver" && c.Adapter != "form") throw new ArgumentException("认证适配器无效。");
+            if (c.Adapter == "form") {
+                if (String.IsNullOrWhiteSpace(c.PortalUrl)) throw new ArgumentException("自定义表单需要手动指定认证页面地址。");
+                if (String.IsNullOrWhiteSpace(c.LoginPath) || !c.LoginPath.StartsWith("/") || c.LoginPath.StartsWith("//") || c.LoginPath.Contains("\\")) throw new ArgumentException("登录路径须以单个 / 开头，且必须位于认证网站同一源。");
+                if (String.IsNullOrWhiteSpace(c.UsernameField) || String.IsNullOrWhiteSpace(c.PasswordField) || c.UsernameField == c.PasswordField) throw new ArgumentException("账号与密码字段名须填写且不能相同。");
+                var extra = Json.DeserializeObject(c.ExtraFields ?? "{}") as System.Collections.Generic.Dictionary<string, object>;
+                if (extra == null || extra.Any(x => x.Value != null && !(x.Value is string) && !(x.Value is bool) && !(x.Value is ValueType))) throw new ArgumentException("附加参数须为简单 JSON 对象，例如 {\"service\":\"internet\"}。");
+                if (extra.ContainsKey(c.UsernameField) || extra.ContainsKey(c.PasswordField)) throw new ArgumentException("附加参数不能覆盖账号密码字段；请勿在其中保存密码。");
+                Uri endpoint = new Uri(new Uri(c.PortalUrl), c.LoginPath);
+                if (endpoint.GetLeftPart(UriPartial.Authority) != new Uri(c.PortalUrl).GetLeftPart(UriPartial.Authority)) throw new ArgumentException("登录路径不能跨网站。");
+            }
+            if (!String.IsNullOrWhiteSpace(c.ProbeUrl)) {
+                Uri probe;
+                if (!Uri.TryCreate(c.ProbeUrl, UriKind.Absolute, out probe) || (probe.Scheme != "http" && probe.Scheme != "https") || probe.UserInfo != "" || String.IsNullOrEmpty(c.ProbeExpected)) throw new ArgumentException("自定义检测须填写 HTTP(S) 地址和完整预期响应文本。");
+            }
         }
         public static void Status(string value) {
             try { File.WriteAllText(StatusFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + value, new UTF8Encoding(false)); } catch { }
@@ -128,6 +152,7 @@ namespace CampusAutoLogin {
     }
 
     public static class NativeWifi {
+        static readonly System.Collections.Generic.Dictionary<Guid, DateTime> lastConnect = new System.Collections.Generic.Dictionary<Guid, DateTime>();
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct InterfaceInfo { public Guid Id; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Description; public int State; }
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -201,6 +226,9 @@ namespace CampusAutoLogin {
                     uint lastCode = 0;
                     foreach (InterfaceInfo info in interfaces) {
                         Guid id = info.Id;
+                        DateTime last;
+                        // Give an in-flight association time to finish; repeated WlanConnect can restart it.
+                        if (lastConnect.TryGetValue(id, out last) && DateTime.UtcNow - last < TimeSpan.FromSeconds(45)) return false;
                         string profile;
                         if (mode == "saved") {
                             profile = FindSavedProfile(handle, id, ssid);
@@ -212,7 +240,7 @@ namespace CampusAutoLogin {
                         }
                         ConnectionParameters p = new ConnectionParameters { Mode = 0, Profile = profile, BssType = 1 };
                         code = WlanConnect(handle, ref id, ref p, IntPtr.Zero);
-                        if (code == 0) return false; // Async connection: confirm the SSID on the next cycle before authenticating.
+                        if (code == 0) { lastConnect[id] = DateTime.UtcNow; return false; }
                         lastCode = code;
                     }
                     throw new InvalidOperationException(lastCode == 1168 ? "找不到系统范围的 Wi-Fi 配置，请选择开放网络或填写 Wi-Fi 密码后重新保存。" : "连接 Wi-Fi 失败，错误码 " + lastCode);
@@ -321,7 +349,7 @@ namespace CampusAutoLogin {
         protected override void OnShutdown() { OnStop(); }
     }
 
-    sealed class SettingsForm : Form {
+    sealed partial class SettingsForm : Form {
         TextBox ssid = new TextBox(), wifiPassword = new TextBox(), username = new TextBox(), password = new TextBox(), portal = new TextBox();
         ComboBox mode = new ComboBox(); NumericUpDown interval = new NumericUpDown();
         Label status = new Label(); TextBox logs = new TextBox(); System.Windows.Forms.Timer timer;
@@ -334,32 +362,7 @@ namespace CampusAutoLogin {
         public SettingsForm(bool preview) {
             previewMode = preview;
             using (Stream iconStream = typeof(SettingsForm).Assembly.GetManifestResourceStream("app.ico")) Icon = new Icon(iconStream);
-            Text = "校园网自动连接 · 后台服务"; ClientSize = new Size(740, 730); MinimumSize = new Size(756, 769);
-            Font = new Font("Microsoft YaHei UI", 10F); StartPosition = FormStartPosition.CenterScreen; BackColor = Color.FromArgb(246, 248, 251);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            Label heading = new Label { Text = "校园网自动连接", Font = new Font(Font.FontFamily, 20F, FontStyle.Bold), ForeColor = Color.FromArgb(28, 49, 77), Location = new Point(28, 21), Size = new Size(660, 42) }; Controls.Add(heading);
-            AddLabel("最小化 / 关闭隐藏到托盘 · 开机自动检测 · 托盘菜单可彻底退出", 28, 69, 680, 25);
-            AddLabel("Wi-Fi 名称（SSID）", 28, 113, 185, 26); Field(ssid, 218, 110, 486); ssid.Text = "XJTUEIE_5G";
-            AddLabel("Wi-Fi 安全类型", 28, 156, 185, 26); mode.SetBounds(218, 153, 486, 29); mode.DropDownStyle = ComboBoxStyle.DropDownList;
-            mode.Items.AddRange(new object[] { "使用 Windows 已保存配置", "开放网络（无 Wi-Fi 密码）", "WPA2-Personal（有 Wi-Fi 密码）", "WPA3-Personal（有 Wi-Fi 密码）" }); mode.SelectedIndex = 0; Controls.Add(mode);
-            AddLabel("Wi-Fi 密码", 28, 199, 185, 26); Field(wifiPassword, 218, 196, 486); wifiPassword.UseSystemPasswordChar = true;
-            AddLabel("网页认证账号", 28, 253, 185, 26); Field(username, 218, 250, 486);
-            AddLabel("网页认证密码", 28, 296, 185, 26); Field(password, 218, 293, 486); password.UseSystemPasswordChar = true;
-            AddLabel("认证地址（可选）", 28, 339, 185, 26); Field(portal, 218, 336, 486); portal.Text = new Configuration().PortalUrl;
-            AddLabel("留空时尝试从网络拦截页面自动发现；已填入你的认证地址。", 218, 370, 490, 28);
-            AddLabel("检测间隔（秒）", 28, 411, 185, 26); interval.SetBounds(218, 408, 112, 29); interval.Minimum = 15; interval.Maximum = 3600; interval.Value = 30; Controls.Add(interval);
-            CheckBox reveal = new CheckBox { Text = "显示密码", Location = new Point(570, 410), Size = new Size(130, 28) };
-            reveal.CheckedChanged += delegate { password.UseSystemPasswordChar = wifiPassword.UseSystemPasswordChar = !reveal.Checked; }; Controls.Add(reveal);
-            Button save = ButtonAt("保存并启用服务", 28, 457, 190); save.BackColor = Color.FromArgb(28, 105, 205); save.ForeColor = Color.White;
-            save.Click += delegate { Act(delegate { Installation.Install(ReadForm()); }); };
-            Button start = ButtonAt("启动 / 重试", 230, 457, 148); start.Click += delegate { Act(Installation.Start); };
-            Button stop = ButtonAt("停止检测", 390, 457, 148); stop.Click += delegate { Act(Installation.Stop); };
-            Button remove = ButtonAt("卸载服务", 550, 457, 154); remove.Click += delegate { Act(Installation.Remove); };
-            status.SetBounds(28, 509, 676, 45); status.ForeColor = Color.FromArgb(28, 70, 125); Controls.Add(status);
-            logs.SetBounds(28, 559, 676, 116); logs.Multiline = true; logs.ReadOnly = true; logs.ScrollBars = ScrollBars.Vertical; logs.BackColor = Color.White; Controls.Add(logs);
-            AddLabel("密码由 Windows 加密保存。服务会持续连接上方指定的 Wi-Fi。", 28, 691, 676, 27);
-            LinkLabel exitLink = new LinkLabel { Text = "彻底退出", Location = new Point(610, 691), Size = new Size(94, 27) };
-            exitLink.LinkClicked += delegate { ExitCompletely(); }; Controls.Add(exitLink); exitLink.BringToFront();
+            BuildModernInterface();
             trayMenu = new ContextMenuStrip();
             trayMenu.Items.Add("打开配置", null, delegate { RestoreFromTray(); });
             trayMenu.Items.Add("启动 / 重试", null, delegate { Act(Installation.Start); });
@@ -372,7 +375,7 @@ namespace CampusAutoLogin {
             mode.SelectedIndexChanged += delegate { wifiPassword.Enabled = mode.SelectedIndex >= 2; };
             wifiPassword.Enabled = false;
             if (!preview && File.Exists(Store.ConfigFile)) {
-                try { Configuration c = Store.Load(); ssid.Text = c.Ssid; mode.SelectedIndex = Array.IndexOf(new [] { "saved", "open", "wpa2", "wpa3" }, c.WifiMode); wifiPassword.Text = c.WifiPassword; username.Text = c.Username; password.Text = c.Password; portal.Text = c.PortalUrl; interval.Value = c.Interval; }
+                try { Configuration c = Store.Load(); ssid.Text = c.Ssid; mode.SelectedIndex = Array.IndexOf(new [] { "saved", "open", "wpa2", "wpa3" }, c.WifiMode); wifiPassword.Text = c.WifiPassword; username.Text = c.Username; password.Text = c.Password; portal.Text = c.PortalUrl; interval.Value = c.Interval; LoadAdvanced(c); }
                 catch { status.Text = "无法读取旧配置，请重新填写并保存。"; }
             }
             if (preview) { status.Text = "服务未安装 · 填写配置后点击“保存并启用服务”"; logs.Text = "运行日志将在这里显示。"; }
@@ -383,20 +386,25 @@ namespace CampusAutoLogin {
         void AddLabel(string text, int x, int y, int w, int h) { Controls.Add(new Label { Text = text, Location = new Point(x, y), Size = new Size(w, h), ForeColor = Color.FromArgb(75, 88, 105) }); }
         void Field(TextBox box, int x, int y, int w) { box.SetBounds(x, y, w, 29); Controls.Add(box); }
         Button ButtonAt(string text, int x, int y, int w) { Button b = new Button { Text = text, Location = new Point(x, y), Size = new Size(w, 39), FlatStyle = FlatStyle.Flat }; Controls.Add(b); return b; }
-        Configuration ReadForm() { return new Configuration { Ssid = ssid.Text.Trim(), WifiMode = new [] { "saved", "open", "wpa2", "wpa3" }[mode.SelectedIndex], WifiPassword = wifiPassword.Text, Username = username.Text.Trim(), Password = password.Text, PortalUrl = portal.Text.Trim(), Interval = (int)interval.Value }; }
-        void Act(Action action) {
+        Configuration ReadForm() { return new Configuration { Ssid = ssid.Text.Trim(), WifiMode = new [] { "saved", "open", "wpa2", "wpa3" }[mode.SelectedIndex], WifiPassword = wifiPassword.Text, Username = username.Text.Trim(), Password = password.Text, PortalUrl = portal.Text.Trim(), Interval = (int)interval.Value, Wired = wired.Checked, Adapter = adapter.SelectedIndex == 1 ? "form" : "portalserver", LoginPath = loginPath.Text.Trim(), UsernameField = userField.Text.Trim(), PasswordField = passField.Text.Trim(), ExtraFields = extra.Text.Trim(), ProbeUrl = probeUrl.Text.Trim(), ProbeExpected = probeExpected.Text }; }
+        async void Act(Action action) {
+            if (busy) return;
             busy = true; UseWaitCursor = true;
-            try { action(); RefreshStatus(); }
+            SetActionsEnabled(false);
+            try { await Task.Run(action); if (!IsDisposed) RefreshStatus(); }
             catch (Exception e) { MessageBox.Show(this, e.Message, "操作未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-            finally { UseWaitCursor = false; busy = false; }
+            finally { if (!IsDisposed) { UseWaitCursor = false; SetActionsEnabled(true); } busy = false; }
         }
         void RefreshStatus() {
             try {
                 string serviceStatus = "未安装";
                 if (Installation.Exists()) using (ServiceController s = new ServiceController(Store.ServiceName)) { serviceStatus = s.Status == ServiceControllerStatus.Running ? "运行中" : s.Status == ServiceControllerStatus.Stopped ? "已停止" : s.Status.ToString(); }
-                status.Text = "系统服务：" + serviceStatus + "\n" + (File.Exists(Store.StatusFile) ? File.ReadAllText(Store.StatusFile, Encoding.UTF8) : "填写配置并保存后启用。");
+                bool paused = File.Exists(Path.Combine(Store.DataDir, "paused"));
+                serviceBadge.Text = paused ? "●  认证已暂停 · 请检查账号后重试" : "●  服务" + serviceStatus;
+                serviceBadge.ForeColor = paused ? Color.FromArgb(183,106,14) : blue;
+                status.Text = "系统服务：" + serviceStatus + (paused ? " · 检测已暂停" : "") + "\n" + (File.Exists(Store.StatusFile) ? File.ReadAllText(Store.StatusFile, Encoding.UTF8) : "填写配置并保存后启用。");
                 string path = Path.Combine(Store.DataDir, "monitor.log");
-                if (File.Exists(path)) { string text = String.Join(Environment.NewLine, File.ReadAllLines(path, Encoding.UTF8).Reverse().Take(60).Reverse()); if (text != logs.Text) { logs.Text = text; logs.SelectionStart = logs.TextLength; logs.ScrollToCaret(); } }
+                if (File.Exists(path)) { string text = ReadLogTail(path); if (text != logs.Text) { logs.Text = text; logs.SelectionStart = logs.TextLength; logs.ScrollToCaret(); } }
             } catch { }
         }
         void HideToTray() {
@@ -407,9 +415,12 @@ namespace CampusAutoLogin {
             }
         }
         internal void RestoreFromTray() { Show(); WindowState = FormWindowState.Normal; ShowInTaskbar = true; BringToFront(); Activate(); }
-        void ExitCompletely() {
-            try { Installation.Stop(); }
+        async void ExitCompletely() {
+            if (busy) return;
+            busy = true;
+            try { await Task.Run((Action)Installation.Stop); }
             catch (Exception e) { MessageBox.Show(this, "未能停止后台检测，程序仍保留在托盘。\n" + e.Message, "无法彻底退出", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            finally { busy = false; }
             exitRequested = true; Close();
         }
         protected override void OnFormClosing(FormClosingEventArgs e) {
@@ -447,8 +458,8 @@ namespace CampusAutoLogin {
                 } catch { return 1; }
             }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-            if (args.Length == 2 && args[0] == "--render") {
-                using (SettingsForm form = new SettingsForm(true)) { form.Show(); Application.DoEvents(); using (Bitmap b = new Bitmap(form.Width, form.Height)) { form.DrawToBitmap(b, form.ClientRectangle.Size == form.Size ? form.ClientRectangle : new Rectangle(Point.Empty, form.Size)); b.Save(args[1]); } } return 0;
+            if (args.Length == 2 && new [] { "--render", "--render-advanced", "--render-status" }.Contains(args[0])) {
+                using (SettingsForm form = new SettingsForm(true)) { form.Show(); form.ShowPage(args[0]=="--render-advanced"?1:args[0]=="--render-status"?2:0); Application.DoEvents(); using (Bitmap b = new Bitmap(form.Width, form.Height)) { form.DrawToBitmap(b, new Rectangle(Point.Empty, form.Size)); b.Save(args[1]); } } return 0;
             }
             if (!Store.IsAdmin) {
                 try { Process.Start(new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location) { Verb = "runas", UseShellExecute = true }); return 0; }
@@ -477,6 +488,16 @@ namespace CampusAutoLogin {
                 string secret = "dummy-p&a+密碼";
                 Check(Store.Unprotect(Store.Protect(secret)) == secret, "machine DPAPI roundtrip");
                 Check(!Store.Protect(secret).Contains(secret), "protected data excludes plaintext");
+                var oldConfig=Store.Json.Deserialize<Configuration>("{\"Ssid\":\"test\",\"Username\":\"user\",\"Password\":\"dummy\"}");
+                Store.Validate(oldConfig); Check(oldConfig.Adapter=="portalserver" && !oldConfig.Wired, "old configuration retains compatible defaults");
+                var formConfig=new Configuration { Wired=true, Ssid="", Username="dummy", Password="dummy", Adapter="form", PortalUrl="https://portal.example.edu/auth", LoginPath="/api/login" };
+                Store.Validate(formConfig); Check(true,"wired custom form configuration accepts empty SSID");
+                formConfig.ExtraFields="{\"password\":\"override\"}";
+                bool overrideRejected=false; try { Store.Validate(formConfig); } catch(ArgumentException) { overrideRejected=true; } Check(overrideRejected,"extra fields cannot override credentials");
+                formConfig.ExtraFields="{}"; formConfig.LoginPath="//elsewhere.example/login";
+                bool crossRejected=false; try { Store.Validate(formConfig); } catch(ArgumentException) { crossRejected=true; } Check(crossRejected,"form endpoint rejects scheme-relative origins");
+                formConfig.LoginPath="/login"; formConfig.ProbeUrl="https://example.edu/test";
+                bool probeRejected=false; try { Store.Validate(formConfig); } catch(ArgumentException) { probeRejected=true; } Check(probeRejected,"custom probe requires expected response text");
                 foreach (string mode in new [] { "open", "wpa2", "wpa3" }) {
                     string xml = NativeWifi.BuildProfile("SSID<&中文", "abc&<>123", mode);
                     XmlDocument doc = new XmlDocument(); doc.LoadXml(xml);
@@ -502,7 +523,7 @@ namespace CampusAutoLogin {
                     Check(rejected, "reject unsafe or ambiguous install directory");
                 }
                 using (SettingsForm form = new SettingsForm(true)) {
-                    ComboBox combo = form.Controls.OfType<ComboBox>().Single();
+                    ComboBox combo = form.Controls.Find("wifiMode", true).OfType<ComboBox>().Single();
                     Check(combo.SelectedIndex == 0 && combo.Text.Contains("Windows"), "GUI initial Wi-Fi mode selected");
                     form.Show(); Application.DoEvents();
                     form.WindowState = FormWindowState.Minimized; Application.DoEvents();

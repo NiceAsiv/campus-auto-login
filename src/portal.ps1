@@ -73,7 +73,8 @@ function Invoke-PortalHttp($Connection, [uri]$Uri, [hashtable]$Form) {
             $cookie = $Connection.Handler.CookieContainer.GetCookies($Uri)['XSRF-TOKEN']
             if ($cookie) { $request.Headers.Add('X-XSRF-TOKEN', [uri]::UnescapeDataString($cookie.Value)) }
         }
-        $response = $Connection.Client.SendAsync($request).GetAwaiter().GetResult()
+        try { $response = $Connection.Client.SendAsync($request).GetAwaiter().GetResult() }
+        catch { throw '网络请求超时或连接中断，将稍后重试。' }
         try {
             return [pscustomobject]@{
                 Status = [int]$response.StatusCode
@@ -155,6 +156,7 @@ function Test-Internet($Connection) {
         @{Uri = 'http://www.msftconnecttest.com/connecttest.txt'; Expected = 'Microsoft Connect Test'},
         @{Uri = 'http://www.msftncsi.com/ncsi.txt'; Expected = 'Microsoft NCSI'}
     )
+    if ($script:ProbeUrl) { $probes = @(@{Uri = $script:ProbeUrl; Expected = $script:ProbeExpected}) }
     foreach ($probe in $probes) {
         try {
             $result = Invoke-PortalHttp $Connection ([uri]$probe.Uri)
@@ -299,6 +301,11 @@ function Set-ServicePortal($Config, $Connection) {
     }
     Add-Type -AssemblyName System.Web
     $builder = New-Object UriBuilder($address)
+    if ($Config.Adapter -eq 'form') {
+        $script:Portal = $builder.Uri
+        $script:SSID = [string]$Config.Ssid
+        return
+    }
     $query = [Web.HttpUtility]::ParseQueryString($builder.Query)
     $query['ssid'] = [string]$Config.Ssid
     if (-not $query['url']) { $query['url'] = 'http://www.msftconnecttest.com/redirect' }
@@ -312,7 +319,34 @@ function Set-ServicePortal($Config, $Connection) {
 
 function Get-ServiceConfiguration { return [CampusAutoLogin.Store]::Load() }
 function Test-ConfiguredWifi($Config) {
+    if ($Config.Wired) { return $true }
     return [CampusAutoLogin.NativeWifi]::EnsureConnected($Config.Ssid, $Config.WifiPassword, $Config.WifiMode)
+}
+
+function Invoke-ConfiguredLogin($Connection, $Config) {
+    if ($Config.Adapter -ne 'form') {
+        $context = Initialize-Portal $Connection
+        $credential = New-Object pscredential($Config.Username, (ConvertTo-SecureString $Config.Password -AsPlainText -Force))
+        Invoke-Login $Connection $context $credential
+        return
+    }
+    # Simple form adapter intentionally does not guess JavaScript encryption or dynamic challenge protocols.
+    $endpoint = New-Object uri($script:Portal, [string]$Config.LoginPath)
+    Assert-PortalOrigin $endpoint
+    $null = Get-PortalPage $Connection $script:Portal
+    $form = @{}
+    $extra = $Config.ExtraFields | ConvertFrom-Json
+    foreach ($property in $extra.PSObject.Properties) { $form[$property.Name] = [string]$property.Value }
+    $form[$Config.UsernameField] = $Config.Username
+    $form[$Config.PasswordField] = $Config.Password
+    try { $result = Invoke-PortalHttp $Connection $endpoint $form } finally { $form.Clear() }
+    if ($result.Status -lt 200 -or $result.Status -ge 400) { throw '认证接口请求失败，请检查登录路径和网络状态。' }
+    Start-Sleep -Seconds 3
+    if (-not (Test-Internet $Connection)) {
+        $errorObject = New-Object InvalidOperationException('表单已提交但联网验证未通过，已暂停自动提交。请检查字段、账号或是否需要验证码。')
+        $errorObject.Data['StopMonitor'] = $true
+        throw $errorObject
+    }
 }
 
 function Start-ServiceMonitor([string]$AssemblyPath = (Join-Path $PSScriptRoot 'CampusAutoLogin.exe')) {
@@ -324,9 +358,12 @@ function Start-ServiceMonitor([string]$AssemblyPath = (Join-Path $PSScriptRoot '
     Write-Log '系统服务检测已启动，正在连接指定 Wi-Fi。'
     while ($true) {
         $delay = 30
+        $config = $null
         $connection = $null
         try {
             $config = Get-ServiceConfiguration
+            $script:ProbeUrl = $config.ProbeUrl
+            $script:ProbeExpected = $config.ProbeExpected
             $delay = $config.Interval
             if (-not (Test-ConfiguredWifi $config)) {
                 if ($previousState -ne 'connecting') { Write-Log '正在连接指定 Wi-Fi，连接成功后自动认证。' }
@@ -336,16 +373,14 @@ function Start-ServiceMonitor([string]$AssemblyPath = (Join-Path $PSScriptRoot '
                 $connection = New-PortalClient
                 if (Test-Internet $connection) {
                     if ($previousState -ne 'online') { Write-Log '指定 Wi-Fi 已连接，网络正常。' }
+                    if ($ServiceMode) { [CampusAutoLogin.Store]::Status('联网检测正常，后台持续监测中。') }
                     $previousState = 'online'; $failures = 0
                 } else {
                     Start-Sleep -Seconds 3
                     if (-not (Test-Internet $connection)) {
                         Set-ServicePortal $config $connection
-                        $context = Initialize-Portal $connection
                         Write-Log '检测到认证失效，正在重新登录。'
-                        $secure = ConvertTo-SecureString $config.Password -AsPlainText -Force
-                        $credential = New-Object pscredential($config.Username, $secure)
-                        Invoke-Login $connection $context $credential
+                        Invoke-ConfiguredLogin $connection $config
                         Start-Sleep -Seconds 3
                         if (-not (Test-Internet $connection)) { throw '已提交认证，但外网检测仍未通过。' }
                         Write-Log '自动认证成功，已恢复联网。'
