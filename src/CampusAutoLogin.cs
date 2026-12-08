@@ -1,4 +1,4 @@
-﻿using System;
+﻿﻿using System;
 using System.IO;
 using System.Text;
 using System.Linq;
@@ -349,98 +349,6 @@ namespace CampusAutoLogin {
         protected override void OnShutdown() { OnStop(); }
     }
 
-    sealed partial class SettingsForm : Form {
-        TextBox ssid = new TextBox(), wifiPassword = new TextBox(), username = new TextBox(), password = new TextBox(), portal = new TextBox();
-        ComboBox mode = new ComboBox(); NumericUpDown interval = new NumericUpDown();
-        Label status = new Label(); TextBox logs = new TextBox(); System.Windows.Forms.Timer timer;
-        bool busy, exitRequested, notified;
-        readonly bool previewMode;
-        NotifyIcon tray;
-        ContextMenuStrip trayMenu;
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterWindowMessage(string name);
-        internal static readonly uint RestoreMessage = RegisterWindowMessage("CampusAutoLogin.ShowSettings.v1");
-        public SettingsForm(bool preview) {
-            previewMode = preview;
-            using (Stream iconStream = typeof(SettingsForm).Assembly.GetManifestResourceStream("app.ico")) Icon = new Icon(iconStream);
-            BuildModernInterface();
-            trayMenu = new ContextMenuStrip();
-            trayMenu.Items.Add("打开配置", null, delegate { RestoreFromTray(); });
-            trayMenu.Items.Add("启动 / 重试", null, delegate { Act(Installation.Start); });
-            trayMenu.Items.Add("停止检测", null, delegate { Act(Installation.Stop); });
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add("彻底退出（停止检测）", null, delegate { ExitCompletely(); });
-            tray = new NotifyIcon { Icon = Icon, Text = "校园网自动连接", ContextMenuStrip = trayMenu, Visible = !preview };
-            tray.DoubleClick += delegate { RestoreFromTray(); };
-            Resize += delegate { if (WindowState == FormWindowState.Minimized) HideToTray(); };
-            mode.SelectedIndexChanged += delegate { wifiPassword.Enabled = mode.SelectedIndex >= 2; };
-            wifiPassword.Enabled = false;
-            if (!preview && File.Exists(Store.ConfigFile)) {
-                try { Configuration c = Store.Load(); ssid.Text = c.Ssid; mode.SelectedIndex = Array.IndexOf(new [] { "saved", "open", "wpa2", "wpa3" }, c.WifiMode); wifiPassword.Text = c.WifiPassword; username.Text = c.Username; password.Text = c.Password; portal.Text = c.PortalUrl; interval.Value = c.Interval; LoadAdvanced(c); }
-                catch { status.Text = "无法读取旧配置，请重新填写并保存。"; }
-            }
-            if (preview) { status.Text = "服务未安装 · 填写配置后点击“保存并启用服务”"; logs.Text = "运行日志将在这里显示。"; }
-            else {
-                RefreshStatus(); timer = new System.Windows.Forms.Timer { Interval = 2500 }; timer.Tick += delegate { if (!busy) RefreshStatus(); }; timer.Start();
-            }
-        }
-        void AddLabel(string text, int x, int y, int w, int h) { Controls.Add(new Label { Text = text, Location = new Point(x, y), Size = new Size(w, h), ForeColor = Color.FromArgb(75, 88, 105) }); }
-        void Field(TextBox box, int x, int y, int w) { box.SetBounds(x, y, w, 29); Controls.Add(box); }
-        Button ButtonAt(string text, int x, int y, int w) { Button b = new Button { Text = text, Location = new Point(x, y), Size = new Size(w, 39), FlatStyle = FlatStyle.Flat }; Controls.Add(b); return b; }
-        Configuration ReadForm() { return new Configuration { Ssid = ssid.Text.Trim(), WifiMode = new [] { "saved", "open", "wpa2", "wpa3" }[mode.SelectedIndex], WifiPassword = wifiPassword.Text, Username = username.Text.Trim(), Password = password.Text, PortalUrl = portal.Text.Trim(), Interval = (int)interval.Value, Wired = wired.Checked, Adapter = adapter.SelectedIndex == 1 ? "form" : "portalserver", LoginPath = loginPath.Text.Trim(), UsernameField = userField.Text.Trim(), PasswordField = passField.Text.Trim(), ExtraFields = extra.Text.Trim(), ProbeUrl = probeUrl.Text.Trim(), ProbeExpected = probeExpected.Text }; }
-        async void Act(Action action) {
-            if (busy) return;
-            busy = true; UseWaitCursor = true;
-            SetActionsEnabled(false);
-            try { await Task.Run(action); if (!IsDisposed) RefreshStatus(); }
-            catch (Exception e) { MessageBox.Show(this, e.Message, "操作未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-            finally { if (!IsDisposed) { UseWaitCursor = false; SetActionsEnabled(true); } busy = false; }
-        }
-        void RefreshStatus() {
-            try {
-                string serviceStatus = "未安装";
-                if (Installation.Exists()) using (ServiceController s = new ServiceController(Store.ServiceName)) { serviceStatus = s.Status == ServiceControllerStatus.Running ? "运行中" : s.Status == ServiceControllerStatus.Stopped ? "已停止" : s.Status.ToString(); }
-                bool paused = File.Exists(Path.Combine(Store.DataDir, "paused"));
-                serviceBadge.Text = paused ? "●  认证已暂停 · 请检查账号后重试" : "●  服务" + serviceStatus;
-                serviceBadge.ForeColor = paused ? Color.FromArgb(183,106,14) : blue;
-                status.Text = "系统服务：" + serviceStatus + (paused ? " · 检测已暂停" : "") + "\n" + (File.Exists(Store.StatusFile) ? File.ReadAllText(Store.StatusFile, Encoding.UTF8) : "填写配置并保存后启用。");
-                string path = Path.Combine(Store.DataDir, "monitor.log");
-                if (File.Exists(path)) { string text = ReadLogTail(path); if (text != logs.Text) { logs.Text = text; logs.SelectionStart = logs.TextLength; logs.ScrollToCaret(); } }
-            } catch { }
-        }
-        void HideToTray() {
-            Hide();
-            if (!previewMode && !notified) {
-                tray.ShowBalloonTip(2500, "已隐藏到后台", "网络检测继续运行。双击托盘图标恢复；右键菜单可彻底退出。", ToolTipIcon.Info);
-                notified = true;
-            }
-        }
-        internal void RestoreFromTray() { Show(); WindowState = FormWindowState.Normal; ShowInTaskbar = true; BringToFront(); Activate(); }
-        async void ExitCompletely() {
-            if (busy) return;
-            busy = true;
-            try { await Task.Run((Action)Installation.Stop); }
-            catch (Exception e) { MessageBox.Show(this, "未能停止后台检测，程序仍保留在托盘。\n" + e.Message, "无法彻底退出", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            finally { busy = false; }
-            exitRequested = true; Close();
-        }
-        protected override void OnFormClosing(FormClosingEventArgs e) {
-            if (!exitRequested && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; HideToTray(); return; }
-            base.OnFormClosing(e);
-        }
-        protected override void WndProc(ref Message m) {
-            if (m.Msg == RestoreMessage) { RestoreFromTray(); return; }
-            base.WndProc(ref m);
-        }
-        protected override void Dispose(bool disposing) {
-            if (disposing) {
-                if (timer != null) timer.Dispose();
-                if (tray != null) { tray.Visible = false; tray.Dispose(); }
-                if (trayMenu != null) trayMenu.Dispose();
-            }
-            base.Dispose(disposing);
-        }
-    }
-
     static class Program {
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
         [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
@@ -459,7 +367,8 @@ namespace CampusAutoLogin {
             }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
             if (args.Length == 2 && new [] { "--render", "--render-advanced", "--render-status" }.Contains(args[0])) {
-                using (SettingsForm form = new SettingsForm(true)) { form.Show(); form.ShowPage(args[0]=="--render-advanced"?1:args[0]=="--render-status"?2:0); Application.DoEvents(); using (Bitmap b = new Bitmap(form.Width, form.Height)) { form.DrawToBitmap(b, new Rectangle(Point.Empty, form.Size)); b.Save(args[1]); } } return 0;
+                using (var ui=new DesktopUi(true)) ui.Render(args[1],args[0]=="--render-advanced"?1:args[0]=="--render-status"?2:0,1080,780,96);
+                return 0;
             }
             if (!Store.IsAdmin) {
                 try { Process.Start(new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location) { Verb = "runas", UseShellExecute = true }); return 0; }
@@ -469,10 +378,13 @@ namespace CampusAutoLogin {
             using (Mutex settingsMutex = new Mutex(true, "Local\\CampusAutoLogin.Settings", out created)) {
                 if (!created) {
                     IntPtr window = FindWindow(null, "校园网自动连接 · 后台服务");
-                    if (window != IntPtr.Zero) PostMessage(window, SettingsForm.RestoreMessage, IntPtr.Zero, IntPtr.Zero);
+                    if (window != IntPtr.Zero) PostMessage(window, DesktopUi.RestoreMessage, IntPtr.Zero, IntPtr.Zero);
                     return 0;
                 }
-                try { Application.Run(new SettingsForm(false)); } finally { settingsMutex.ReleaseMutex(); }
+                try {
+                    var app=new System.Windows.Application { ShutdownMode=System.Windows.ShutdownMode.OnMainWindowClose };
+                    using(var ui=new DesktopUi(false)) { app.SessionEnding+=delegate { ui.EndSession(); }; app.Run(ui.View); }
+                } finally { settingsMutex.ReleaseMutex(); }
             }
             return 0;
         }
@@ -522,16 +434,12 @@ namespace CampusAutoLogin {
                     bool rejected = false; try { Store.ResolveInstallDirectory(invalidPath, defaultDirectory); } catch (InvalidOperationException) { rejected = true; }
                     Check(rejected, "reject unsafe or ambiguous install directory");
                 }
-                using (SettingsForm form = new SettingsForm(true)) {
-                    ComboBox combo = form.Controls.Find("wifiMode", true).OfType<ComboBox>().Single();
-                    Check(combo.SelectedIndex == 0 && combo.Text.Contains("Windows"), "GUI initial Wi-Fi mode selected");
-                    form.Show(); Application.DoEvents();
-                    form.WindowState = FormWindowState.Minimized; Application.DoEvents();
-                    Check(!form.Visible && !form.IsDisposed, "minimize hides window while preserving application");
-                    form.RestoreFromTray(); Application.DoEvents();
-                    Check(form.Visible && form.WindowState == FormWindowState.Normal, "tray restore reopens configuration");
-                    form.Close(); Application.DoEvents();
-                    Check(!form.Visible && !form.IsDisposed, "close button hides without disposing configuration");
+                using(var ui=new DesktopUi(true)) {
+                    string layouts=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(output)),"layouts"); Directory.CreateDirectory(layouts);
+                    Check(ui.CheckLayouts(layouts)==36,"WPF layouts: three pages, three widths, four DPI render scales");
+                    ui.View.Show(); ui.Hide(); Check(!ui.View.IsVisible,"WPF hide preserves configuration window");
+                    ui.Restore(); Check(ui.View.IsVisible,"WPF tray restore reopens window");
+                    ui.View.Close(); Check(!ui.View.IsVisible,"WPF close hides without terminating UI");
                 }
                 report.AppendLine("All " + count + " tests passed."); File.WriteAllText(output, report.ToString()); return 0;
             } catch (Exception e) { report.AppendLine("FAIL " + e); File.WriteAllText(output, report.ToString()); return 1; }

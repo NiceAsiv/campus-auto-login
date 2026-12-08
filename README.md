@@ -5,9 +5,11 @@
 [![CI](https://github.com/NiceAsiv/campus-auto-login/actions/workflows/ci.yml/badge.svg)](https://github.com/NiceAsiv/campus-auto-login/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Windows 校园网自动连接工具：连接指定 Wi-Fi，检测联网状态，并在认证失效后自动登录。提供图形配置、托盘运行和开机自启的系统服务。
+Windows 校园网自动连接工具：连接指定 Wi-Fi，检测联网状态，并在认证失效后自动登录。提供 WPF / XAML 图形界面、托盘运行和开机自启的系统服务。
 
 **[下载安装包](https://github.com/NiceAsiv/campus-auto-login/releases/latest) · [使用说明](docs/USAGE.zh-CN.md) · [更新日志](docs/CHANGELOG.md)**
+
+![WPF 配置界面，无真实账号](docs/images/wpf-interface.png)
 
 ## 功能
 
@@ -18,7 +20,8 @@ Windows 校园网自动连接工具：连接指定 Wi-Fi，检测联网状态，
 - 自选安装目录，升级自动填入已有目录并保留账号配置。
 - 使用 Windows DPAPI 加密保存密码，日志不记录密码或原始认证响应。
 - 提供开始菜单、系统卸载入口、故障重试和认证拒绝暂停机制。
-- 浅色侧栏与卡片界面；有线模式、自定义表单、联网探测和诊断报告导出。
+- WPF 自动布局：标签与输入框分别排布，窄窗口自动切换单列，长页面滚动，保存操作固定在底部。
+- 有线模式、自定义表单、联网探测和诊断报告导出。
 
 ## 适配范围
 
@@ -58,7 +61,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-installe
 
 ```text
 assets/       Logo 与 Windows 图标
-src/          WinForms / Windows 服务宿主、认证引擎
+src/          WPF / XAML 界面、Windows 服务宿主、认证引擎
 installer/    安装、升级、卸载脚本及随附说明
 scripts/      构建与离线检查入口
 tests/        认证、服务流程、系统账户启动回归检查
@@ -67,7 +70,7 @@ legacy/       早期脚本入口，仅作兼容保留
 .github/      CI、版本发布与问题反馈模板
 ```
 
-离线检查使用模拟凭据和本机回环服务器，不提交真实登录、不安装服务、不修改实际 Wi-Fi。现有测试覆盖了 72 项断言；真实校园网络认证、开机恢复和安装升级需要在目标电脑验证。
+离线检查使用模拟凭据和本机回环服务器，不提交真实登录、不安装服务、不修改实际 Wi-Fi。现有测试覆盖了 72 项断言，其中 WPF 布局检查会渲染三个页面、三种窗口宽度及四种 DPI 输出比例，并检查最小视口的底部操作区。DPI 渲染不能替代实际跨屏缩放测试；真实校园网络认证、开机恢复和安装升级需要在目标电脑验证。
 
 欢迎通过 Issue 反馈可脱敏复现的问题，提交代码前请阅读 [贡献指南](CONTRIBUTING.md)。请勿上传真实账号、密码、配置、抓包或未脱敏日志。安全问题参见 [SECURITY.md](SECURITY.md)。
 
