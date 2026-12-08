@@ -367,7 +367,7 @@ namespace CampusAutoLogin {
             }
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
             if (args.Length == 2 && new [] { "--render", "--render-advanced", "--render-status" }.Contains(args[0])) {
-                using (var ui=new DesktopUi(true)) ui.Render(args[1],args[0]=="--render-advanced"?1:args[0]=="--render-status"?2:0,1080,780,96);
+                using (var ui=new DesktopUi(true)) ui.Render(args[1],args[0]=="--render-advanced"?1:args[0]=="--render-status"?2:0,900,740,96);
                 return 0;
             }
             if (!Store.IsAdmin) {
